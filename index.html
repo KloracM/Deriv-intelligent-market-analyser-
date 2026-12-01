@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#080f1d">
-<title>Deriv Intelligent Market Analyser V3</title>
+<title>Deriv Intelligent Market Analyser V5</title>
 
 <style>
 :root{
@@ -1039,8 +1039,13 @@ DERIV INTELLIGENT MARKET ANALYSER V3.0 · Analysis only · Not financial advice
 
 const $ = id => document.getElementById(id);
 
-const WS_URL =
-"wss://api.derivws.com/trading/v1/options/ws/public";
+const WS_URLS = [
+"wss://api.derivws.com/trading/v1/options/ws/public",
+"wss://ws.derivws.com/websockets/v3?app_id=1089",
+"wss://ws.binaryws.com/websockets/v3?app_id=1089"
+];
+let wsIdx = 0;
+let wsOpened = false;
 
 const MAX_TICKS = 1200;
 const MIN_SAMPLE = 100;
@@ -1178,7 +1183,8 @@ resetMarket();
 setStatus("CONNECTING...");
 
 try {
-socket=new WebSocket(WS_URL);
+wsOpened=false;
+socket=new WebSocket(WS_URLS[wsIdx%WS_URLS.length]);
 } catch(e) {
 setStatus("CONNECTION FAILED","#ff5b75");
 return;
@@ -1196,6 +1202,7 @@ const connectionTimeout = setTimeout(() => {
 
 currentSocket.onopen=()=>{
 if(socket!==currentSocket)return;
+wsOpened=true;
 clearTimeout(connectionTimeout);
 
 setStatus("CONNECTED · REQUESTING HISTORY","#00e69a");
@@ -1289,10 +1296,15 @@ currentSocket.onerror = (event) => {
             clearTimeout(historyTimeout);
         }
 
-        setStatus("WEBSOCKET ERROR", "#ff5b75");
+        const failedUrl = WS_URLS[wsIdx%WS_URLS.length];
+        if (!wsOpened) wsIdx++;
+
+        setStatus("WEBSOCKET ERROR · " + failedUrl.split("/")[2], "#ff5b75");
 
         $("scanresult").textContent =
-            "WebSocket connection error. Check network, API access and browser console.";
+            "Could not open " + failedUrl +
+            "\nPage origin: " + location.origin +
+            "\nTrying the next endpoint automatically. If all fail, host this file on GitHub Pages (https) or try another network.";
     }
 };
 
@@ -2884,13 +2896,7 @@ if (
     `;
 }
     
-if (
-    qualified &&
-    (
-        !pendingContractPrediction ||
-        pendingContractPrediction.status !== "ACTIVE"
-    )
-) {
+{
     let cleanPrediction = prediction;
 
     /* =================================
@@ -3031,7 +3037,7 @@ ${lockMessage}
     lastAIScanSignature = signature;
 
 }
-            
+}
 
 
 /* Scan */
@@ -3385,8 +3391,211 @@ update();
     });
 
 })();
+
+/* =====================================================
+   RESEARCH SUITE (added): technicals, 4 contract engines,
+   Markov next-digit research with 85% out-of-sample gate,
+   validation, performance tracking, auto-reconnect
+===================================================== */
+(function(){
+"use strict";
+const $r=id=>document.getElementById(id);
+const gl=(k,d)=>{try{const v=JSON.parse(localStorage.getItem(k));return v??d}catch(e){return d}};
+const sv=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
+let RS=Object.assign({dur:5,pay:"",bar:"auto",tm:"auto",td:0},gl("rsSettings",{}));
+let H=gl("rsHist",[]);H.forEach(h=>{if(h.st==="pending")h.st="void"});
+let tc=0,R={},dirty=false,lastTick=0,rcT=0,rcN=0,D=[],P=[];
+const cnt=(a,f)=>a.reduce((s,x)=>s+(f(x)?1:0),0),lap=(k,n)=>(k+1)/(n+2);
+const zsc=(k,n,p0)=>n?(k-n*p0)/Math.sqrt(n*p0*(1-p0)):0;
+const pc=x=>x==null?"—":(x*100).toFixed(1)+"%";
+const kv=(k,v)=>`<div style="background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px"><span style="display:block;color:var(--muted);font-size:11px">${k}</span><b>${v}</b></div>`;
+const grid=a=>`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:8px 0">${a.join("")}</div>`;
+const tbl=(h,rows)=>`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px;margin:6px 0"><tr>${h.map(x=>`<th style="text-align:left;padding:4px;border-bottom:1px solid var(--line)">${x}</th>`).join("")}</tr>${rows.map(r=>`<tr>${r.map(x=>`<td style="padding:4px;border-bottom:1px solid var(--line)">${x}</td>`).join("")}</tr>`).join("")}</table></div>`;
+
+/* ---- indicators ---- */
+function ema(a,n){const k=2/(n+1),o=[a[0]];for(let i=1;i<a.length;i++)o.push(a[i]*k+o[i-1]*(1-k));return o}
+function atr(k){const a=P.slice(-k-1);let s=0;for(let i=1;i<a.length;i++)s+=Math.abs(a[i]-a[i-1]);return s/(a.length-1)}
+function rsi(k){let g=0,l=0;for(let i=1;i<=k;i++){const d=P[i]-P[i-1];d>0?g+=d:l-=d}g/=k;l/=k;for(let i=k+1;i<P.length;i++){const d=P[i]-P[i-1];g=(g*(k-1)+Math.max(d,0))/k;l=(l*(k-1)+Math.max(-d,0))/k}return l===0?100:100-100/(1+g/l)}
+function tech(){
+  const n=P.length,e9=ema(P,9),e21=ema(P,21),e50=ema(P,50),a=atr(14)||1e-9,a2=atr(Math.min(200,n-2))||a;
+  const m12=ema(P,12),m26=ema(P,26),ml=m12.map((v,i)=>v-m26[i]),ms=ema(ml,9),w=P.slice(-50);
+  const x9=e9[n-1],x21=e21[n-1],x50=e50[n-1],dir=Math.abs(x9-x21)<.1*a?0:Math.sign(x9-x21),rs=rsi(14),s=Math.abs(x9-x50)/a;
+  let run=0;for(let i=n-1;i>0;i--){const q=Math.sign(P[i]-P[i-1]);if(!q||(run&&Math.sign(run)!==q))break;run+=q}
+  const vr=a/a2;
+  return{e9:x9,e21:x21,e50:x50,rsi:rs,macd:ml[n-1],sig:ms[n-1],hist:ml[n-1]-ms[n-1],atr:a,sup:Math.min(...w),res:Math.max(...w),dir,run,
+    cond:dir>0&&x21>x50?"Bullish":dir<0&&x21<x50?"Bearish":dir===0?"Sideways":"Mixed / transition",str:s<1?"Weak":s<3?"Moderate":"Strong",
+    acc:(P[n-1]-P[n-2])-(P[n-2]-P[n-3]),vol:vr>1.3?"High":vr<.7?"Low":"Normal",
+    warn:(dir>0&&rs>70)?"Overbought in uptrend":(dir<0&&rs<30)?"Oversold in downtrend":"None"};
+}
+
+/* ---- contract engines ---- */
+function cand(f,p0,w){const a=D.slice(-w),n=a.length,k=cnt(a,f);return{f,p0,n,k,p:lap(k,n),z:zsc(k,n,p0)}}
+const okc=c=>c.n>=100&&c.p>=.5&&c.z>=2;
+function pick(cs,o){
+  const el=cs.filter(okc).sort((a,b)=>b.z-a.z),b=el[0]||cs.slice().sort((a,b)=>b.z-a.z)[0];
+  o.q=!!el[0];o.side=b.side;o.arg=b.arg;o.p=b.p;o.z=b.z;o.n=b.n;
+  o.note=`${b.k}/${b.n} ticks (random ${pc(b.p0)}); last 50: ${pc(cnt(D.slice(-50),b.f)/Math.min(50,D.length))}; z=${b.z.toFixed(2)}`;
+}
+function riseFall(){
+  const n=P.length,N=Math.max(1,+RS.dur||5),o={name:"Rise/Fall",q:false,model:"EMA9/21 state vs past outcomes"};
+  if(n<150){o.note=`Collecting (${n}/150 ticks)`;return o}
+  const e9=ema(P,9),e21=ema(P,21),a=atr(14)||1e-9,dr=j=>{const d=e9[j]-e21[j];return Math.abs(d)<.1*a?0:Math.sign(d)},cur=dr(n-1);
+  if(!cur){o.note="Sideways: no directional evidence";return o}
+  let t=0,k=0;for(let j=50;j<n-N;j+=N)if(dr(j)===cur){t++;if(cur>0?P[j+N]>P[j]:P[j+N]<P[j])k++}
+  o.side=cur>0?"Rise":"Fall";o.n=t;o.p=lap(k,t);o.z=zsc(k,t,.5);o.q=t>=50&&o.p>=.5&&o.z>=2;
+  o.note=`${t} comparable past states over ${N}-tick horizons; ${k} moved ${cur>0?"up":"down"}; z=${o.z.toFixed(2)}`;return o;
+}
+function overUnder(){
+  const o={name:"Over/Under",model:"Barrier frequency vs random (500 ticks)"};
+  if(D.length<100){o.q=false;o.note=`Collecting (${D.length}/100)`;return o}
+  const bs=RS.bar==="auto"?[0,1,2,3,4,5,6,7,8,9]:[+RS.bar],cs=[];
+  bs.forEach(b=>{if(b<9)cs.push({side:"Over",arg:b,...cand(d=>d>b,(9-b)/10,500)});if(b>0)cs.push({side:"Under",arg:b,...cand(d=>d<b,b/10,500)})});
+  pick(cs,o);return o;
+}
+function matchDiffer(){
+  const o={name:"Matches/Differs",model:"Target-digit frequency vs random (500 ticks)"};
+  if(D.length<100){o.q=false;o.note=`Collecting (${D.length}/100)`;return o}
+  const ds=RS.tm==="manual"?[+RS.td]:[0,1,2,3,4,5,6,7,8,9],cs=[];
+  ds.forEach(d=>{cs.push({side:"Matches",arg:d,...cand(x=>x===d,.1,500)});cs.push({side:"Differs",arg:d,...cand(x=>x!==d,.9,500)})});
+  pick(cs,o);const l=D.lastIndexOf(o.arg);o.note+=`; digit ${o.arg} last seen ${l<0?"never":D.length-1-l+" ticks ago"} (overdue is not due)`;return o;
+}
+function evenOdd(){
+  const o={name:"Even/Odd",model:"Parity frequency vs 50% (500 ticks)"};
+  if(D.length<100){o.q=false;o.note=`Collecting (${D.length}/100)`;return o}
+  const a=D.slice(-500),n=a.length,ev=cnt(a,d=>d%2===0),k=Math.max(ev,n-ev);
+  o.side=ev>=n-ev?"Even":"Odd";o.n=n;o.p=lap(k,n);o.z=zsc(k,n,.5);o.q=o.p>=.5&&o.z>=2;
+  o.note=`Even ${pc(ev/n)} / Odd ${pc(1-ev/n)} over ${n}; last 100 even ${cnt(D.slice(-100),d=>d%2===0)}%; z=${o.z.toFixed(2)}`;return o;
+}
+
+/* ---- next digit research (frequency + Markov 1-3, walk-forward calibration) ---- */
+function research(){
+  const n=D.length;if(n<200)return null;
+  const f=Array(10).fill(0),C=[0,{},{},{}],key=(t,k)=>D.slice(t-k,t).join("");
+  const dists=t=>{const r=[f.map(c=>(c+1)/(t+10))];
+    for(let k=1;k<=3;k++){const c=t>=k?C[k][key(t,k)]:null,s=c?c.reduce((x,y)=>x+y,0):0;r.push(Array.from({length:10},(_,d)=>((c?c[d]:0)+1)/(s+10)))}return r};
+  const upd=t=>{f[D[t]]++;for(let k=1;k<=3;k++)if(t>=k){const q=key(t,k);(C[k][q]=C[k][q]||Array(10).fill(0))[D[t]]++}};
+  const ens=r=>{const a=Array(10).fill(0);r.forEach(x=>x.forEach((v,d)=>a[d]+=v/4));return a};
+  const top=a=>a.indexOf(Math.max(...a)),st=Math.min(300,n>>1),oos=[];
+  for(let t=0;t<st;t++)upd(t);
+  for(let t=st;t<n;t++){const e=ens(dists(t)),d=top(e);oos.push({p:e[d],h:D[t]===d?1:0});upd(t)}
+  const r=dists(n),e=ens(r),d=top(e),raw=e[d];
+  const order=e.map((p,d)=>({d,p})).sort((a,b)=>b.p-a.p).slice(0,3);
+  const near=oos.filter(x=>Math.abs(x.p-raw)<=.02),calN=near.length,cal=calN>=30?near.reduce((s,x)=>s+x.h,0)/calN:null;
+  const agree=r.filter(x=>top(x)===d).length;
+  return{top:order,raw,cal,calN,agree,oosAcc:oos.reduce((s,x)=>s+x.h,0)/oos.length,oosN:oos.length,n,models:r.map(x=>top(x)),
+    q:cal!==null&&cal>=.85&&agree>=3,
+    why:cal===null?`Only ${calN} comparable out-of-sample predictions (need 30)`:cal<.85?`Calibrated probability ${pc(cal)} is below 85%`:agree<3?"Models disagree":"Meets all rules"};
+}
+function dstat(){
+  const w=[25,50,100,250,500],c=w.map(x=>{const a=Array(10).fill(0);D.slice(-x).forEach(d=>a[d]++);return a}),a=c[2],ix=[...Array(10).keys()];
+  const since=d=>{const i=D.lastIndexOf(d);return i<0?D.length:D.length-1-i};
+  return{w,c,hot:ix.slice().sort((x,y)=>a[y]-a[x]).slice(0,3),cold:ix.slice().sort((x,y)=>a[x]-a[y]).slice(0,3),over:ix.slice().sort((x,y)=>since(y)-since(x)).slice(0,3).map(d=>d+" ("+since(d)+")")};
+}
+
+/* ---- predictions & validation ---- */
+const mk=()=>typeof market==="string"?market:"?";
+function addPred(type,side,arg,p,q,model,dur){
+  H.push({ts:Date.now(),sym:mk(),type,side,arg,p,q,model,dur,tc0:tc,entry:P.at(-1),entryDigit:D.at(-1),st:"pending"});
+  if(H.length>800)H.splice(0,H.length-800);
+}
+function settle(h,price,dg){
+  h.exit=price;h.exitDigit=dg;let ok;
+  if(h.type==="Rise/Fall")ok=h.side==="Rise"?price>h.entry:price<h.entry;
+  else if(h.type==="Over/Under")ok=h.side==="Over"?dg>h.arg:dg<h.arg;
+  else if(h.type==="Matches/Differs")ok=h.side==="Matches"?dg===h.arg:dg!==h.arg;
+  else if(h.type==="Even/Odd")ok=h.side==="Even"?dg%2===0:dg%2===1;
+  else ok=dg===h.arg;
+  h.st=ok?"win":"loss";
+}
+function settleAll(){
+  const p=prices.at(-1),d=digits.at(-1),m=mk();
+  for(const h of H)if(h.st==="pending"&&h.sym===m){if(tc===h.tc0+h.dur)settle(h,p,d);else if(tc>h.tc0+h.dur)h.st="void"}
+  sv("rsHist",H);
+}
+function scan(){
+  D=digits;P=prices;
+  if(D.length<30){R={};return}
+  R.tech=tech();R.nd=research();R.rf=riseFall();R.ou=overUnder();R.md=matchDiffer();R.eo=evenOdd();
+  const m=mk(),pend=t=>H.some(h=>h.st==="pending"&&h.sym===m&&h.type===t);
+  for(const e of[R.rf,R.ou,R.md,R.eo])if(e.q&&!pend(e.name))addPred(e.name,e.side,e.arg,e.p,true,e.model,Math.max(1,+RS.dur||5));
+  if(R.nd&&!pend("Next Digit"))addPred("Next Digit","Digit",R.nd.top[0].d,R.nd.cal,R.nd.q,"Freq+Markov1-3",1);
+  sv("rsHist",H);
+}
+const res=l=>l.filter(h=>h.st==="win"||h.st==="loss");
+const acc=l=>{const r=res(l),w=cnt(r,h=>h.st==="win");return r.length?`${(w/r.length*100).toFixed(1)}% (${w}/${r.length})`:"no data"};
+const lastN=(l,k)=>res(l).slice(-k);
+
+/* ---- rendering ---- */
+function evInfo(e){if(!e.p)return"";const be=(1-e.p)/e.p;return`Break-even payout ≥ ${(be*100).toFixed(1)}%`+(RS.pay!==""?` · EV/1 stake ${(e.p*RS.pay/100-(1-e.p)).toFixed(3)}`:" · enter payout for EV")}
+function card(e){
+  const none=e.name==="Even/Odd"?"NO CLEAR SIGNAL":"NO QUALIFIED SIGNAL",pr=e.side?e.side+(e.arg!==undefined?" "+e.arg:""):"—";
+  return`<div style="background:var(--panel2);border:1px solid ${e.q?"var(--green)":"var(--line)"};border-radius:10px;padding:10px"><div style="color:var(--muted);font-size:12px">${e.name}</div>
+  <div style="font-size:20px;font-weight:700;opacity:${e.q?1:.55}">${pr}</div><b style="color:${e.q?"var(--green)":"var(--gold)"}">${e.q?"QUALIFIED":none}</b>
+  <div>Est. probability ${e.p?pc(e.p):"—"} · Support ${!e.q?"Low":e.z>=3?"Higher":"Moderate"}</div><small style="color:var(--muted)">${e.note||""}<br>${evInfo(e)}</small></div>`;
+}
+function perf(){
+  const nd=H.filter(h=>h.type==="Next Digit"),q=nd.filter(h=>h.q),r=res(H),types=[...new Set(H.map(h=>h.type))],ms=[...new Set(H.map(h=>h.sym))];
+  const by=(l,f)=>{const m={};res(l).forEach(h=>{const k=f(h);(m[k]=m[k]||[]).push(h)});return Object.entries(m).sort()};
+  const bands=[[.5,.6],[.6,.7],[.7,.8],[.8,.9],[.9,1.01]];
+  const weak=lastN(q,20).length>=10&&cnt(lastN(q,20),h=>h.st==="win")/lastN(q,20).length<.85;
+  return`<h3 style="margin:12px 0 4px">Next Digit: verified live accuracy</h3>`+tbl(["Window","Qualified only","All predictions"],[["Last 20",acc(lastN(q,20)),acc(lastN(nd,20))],["Last 50",acc(lastN(q,50)),acc(lastN(nd,50))],["Last 100",acc(lastN(q,100)),acc(lastN(nd,100))],["Overall",acc(q),acc(nd)]])
+  +tbl(["Digit","Accuracy"],by(nd,h=>h.arg).map(([k,v])=>[k,acc(v)]))+tbl(["Market","Accuracy"],by(nd,h=>h.sym).map(([k,v])=>[k,acc(v)]))
+  +(weak?`<p style="color:var(--gold)">⚠ Qualified predictions are below the 85% target: model reliability is degraded.</p>`:"")
+  +`<h3 style="margin:12px 0 4px">All contracts (validated outcomes only)</h3>`+tbl(["Total","Correct","Wrong","Accuracy","Recent 20"],[[r.length,cnt(r,h=>h.st==="win"),cnt(r,h=>h.st==="loss"),acc(H),acc(lastN(H,20))]])
+  +tbl(["Contract","Accuracy"],types.map(t=>[t,acc(H.filter(h=>h.type===t))]))+tbl(["Market","Accuracy"],ms.map(t=>[t,acc(H.filter(h=>h.sym===t))]))
+  +tbl(["Stated probability","Accuracy"],bands.map(([a,b])=>[pc(a)+"–"+pc(Math.min(b,1)),acc(H.filter(h=>h.p>=a&&h.p<b))]))
+  +`<h3 style="margin:12px 0 4px">Prediction history</h3>`+(H.length?tbl(["Time","Market","Contract","Prediction","Entry→Exit","Digits","Prob.","Result"],H.slice(-40).reverse().map(h=>[new Date(h.ts).toLocaleTimeString(),h.sym,h.type+(h.q?" ✓":""),h.side+(h.arg!==undefined?" "+h.arg:""),h.entry+(h.exit!==undefined?"→"+h.exit:""),h.entryDigit+(h.exitDigit!==undefined?"→"+h.exitDigit:""),pc(h.p),h.st==="win"?"Correct":h.st==="loss"?"Wrong":h.st])):"<p>No predictions yet.</p>");
+}
+function render(){
+  const o=$r("rsBody");if(!o)return;
+  if(!digits.length||digits.length<30){o.innerHTML=`<p style="color:var(--muted)">Collecting ticks (${digits.length}/30). Connect first.</p>`+perf();return}
+  const t=R.tech,nd=R.nd,ds=dstat(),m=Math.max(...ds.c[3]);
+  let h=`<h3 style="margin:8px 0 4px">Technical analysis</h3>`+(t?grid([kv("EMA 9 / 21 / 50",[t.e9,t.e21,t.e50].map(x=>x.toFixed(pip)).join(" / ")),kv("RSI 14",t.rsi.toFixed(1)),kv("MACD / signal",t.macd.toFixed(4)+" / "+t.sig.toFixed(4)),kv("MACD histogram",t.hist.toFixed(4)),kv("ATR (14)",t.atr.toFixed(4)),kv("Support / Resistance (50)",t.sup.toFixed(pip)+" / "+t.res.toFixed(pip)),kv("Condition",t.cond+" ("+t.str+")"),kv("Volatility",t.vol),kv("Consecutive ticks",(t.run>0?"+":"")+t.run),kv("Acceleration",t.acc.toFixed(4)),kv("Reversal warning",t.warn)]):"");
+  const es=[R.rf,R.ou,R.md,R.eo].filter(Boolean),rank=es.filter(e=>e.q).sort((a,b)=>b.z-a.z).map(e=>e.name+" "+e.side+(e.arg!==undefined?" "+e.arg:"")).join(" › ");
+  h+=`<h3 style="margin:12px 0 4px">AI scanner: four contracts</h3><p style="color:var(--muted);font-size:12px">Qualified = probability ≥ 50% and statistically significant vs random (z ≥ 2, ≥ 100 samples). Compare break-even payout with Deriv's real quote.</p>`+grid(es.map(card))+`<p>Ranking: ${rank||`<span style="color:var(--gold)">No qualified signal. Waiting is the recommended action.</span>`}</p>`;
+  h+=`<h3 style="margin:12px 0 4px">Next Digit Research Engine (85% gate)</h3>`;
+  h+=nd?grid([kv("Predicted digit",nd.q?`<span style="color:var(--green)">${nd.top[0].d}</span>`:nd.top[0].d+" <small>(not qualified)</small>"),kv("Qualification",nd.q?`<span style="color:var(--green)">QUALIFIED</span>`:`<span style="color:var(--gold)">WAIT</span>`),kv("Raw model probability",pc(nd.raw)),kv("Calibrated probability",pc(nd.cal)),kv("Research window",nd.n+" ticks"),kv("Model agreement",nd.agree+"/4"),kv("Out-of-sample accuracy",pc(nd.oosAcc)+" ("+nd.oosN+")"),kv("Random baseline","10.0%")])
+   +`<p style="font-size:12px;color:var(--muted)">${nd.why}. Calibrated = observed hit rate of earlier out-of-sample predictions (walk-forward, each used only earlier ticks) with similar raw probability. Needs ≥ 85%, ≥ 30 samples, ≥ 3/4 models agreeing. Top 3: ${nd.top.map(x=>x.d+" ("+pc(x.p)+")").join(", ")}. Models: freq ${nd.models[0]}, Markov-1 ${nd.models[1]}, Markov-2 ${nd.models[2]}, Markov-3 ${nd.models[3]}.</p>`:`<p style="color:var(--muted)">Needs 200 ticks (have ${digits.length}).</p>`;
+  h+=`<h3 style="margin:12px 0 4px">Digit statistics</h3><div style="display:flex;gap:4px;align-items:flex-end;height:80px">${ds.c[3].map((v,d)=>`<div style="flex:1;background:var(--cyan);color:#06121f;font-size:10px;text-align:center;min-height:12px;height:${Math.max(12,v/m*80)}px">${d}<br>${(v/Math.min(250,digits.length)*100).toFixed(0)}%</div>`).join("")}</div>`
+   +tbl(["Window",...[...Array(10).keys()]],ds.w.map((w,i)=>[w,...ds.c[i].map(v=>(v/Math.min(w,digits.length)*100).toFixed(0)+"%")]))
+   +`<p>Hot: ${ds.hot.join(", ")} · Cold: ${ds.cold.join(", ")} · Overdue: ${ds.over.join(", ")} <small style="color:var(--muted)">(overdue digits are not "due")</small></p>`;
+  o.innerHTML=h+perf();
+}
+function schedule(){if(dirty)return;dirty=true;setTimeout(()=>{dirty=false;try{scan();render()}catch(e){console.error("Research suite:",e)}},300)}
+
+/* ---- hooks into the existing app ---- */
+const _pt=processTick;processTick=function(q,p,e){_pt(q,p,e);tc++;lastTick=Date.now();settleAll();schedule()};
+const _lh=loadHistory;loadHistory=function(d,p){_lh(d,p);H.forEach(h=>{if(h.st==="pending")h.st="void"});lastTick=Date.now();schedule()};
+const _rm=resetMarket;resetMarket=function(){_rm();H.forEach(h=>{if(h.st==="pending")h.st="void"});R={};schedule()};
+
+/* ---- panel ---- */
+const sec=document.createElement("section");sec.className="panel";sec.id="rsPanel";
+sec.innerHTML=`<h2>RESEARCH SUITE · TECHNICALS · SCANNER · NEXT DIGIT 85% GATE</h2>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin-bottom:8px">
+<label style="font-size:11px;color:var(--muted)">Duration (ticks)<br><input id="rs_dur" type="number" min="1" max="10" style="width:70px"></label>
+<label style="font-size:11px;color:var(--muted)">Payout profit % (for EV)<br><input id="rs_pay" type="number" min="0" step="0.1" style="width:90px"></label>
+<label style="font-size:11px;color:var(--muted)">Barrier<br><select id="rs_bar"><option value="auto">Auto</option>${[...Array(10).keys()].map(i=>`<option>${i}</option>`).join("")}</select></label>
+<label style="font-size:11px;color:var(--muted)">Match target<br><select id="rs_tm"><option value="auto">Auto</option><option value="manual">Manual</option></select></label>
+<label style="font-size:11px;color:var(--muted)">Digit<br><select id="rs_td">${[...Array(10).keys()].map(i=>`<option>${i}</option>`).join("")}</select></label>
+<button id="rs_scan">RUN RESEARCH SCAN</button><button id="rs_clear">CLEAR RESEARCH HISTORY</button></div><div id="rsBody"></div>`;
+const main=document.querySelector("main"),secs=main.querySelectorAll(":scope > section.panel");main.insertBefore(sec,secs[secs.length-1]);
+[["dur"],["pay"],["bar"],["tm"],["td"]].forEach(([k])=>{const e=$r("rs_"+k);e.value=RS[k];e.addEventListener("change",()=>{RS[k]=k==="pay"?(e.value===""?"":+e.value):k==="dur"?Math.max(1,Math.min(10,+e.value||5)):e.value;sv("rsSettings",RS);schedule()})});
+$r("rs_scan").addEventListener("click",()=>{scan();render()});
+$r("rs_clear").addEventListener("click",()=>{if(confirm("Delete research prediction history?")){H=[];sv("rsHist",H);render()}});
+
+/* ---- auto-reconnect watchdog ---- */
+setInterval(()=>{
+  const st=($r("status").textContent||"");
+  if(/LIVE STREAM/.test(st)&&socket&&Date.now()-lastTick<20000)rcN=0;
+  if(manualClose||Date.now()<rcT)return;
+  const dead=!socket&&/CLOSED|ERROR|TIMEOUT|FAILED/.test(st),stale=socket&&/LIVE STREAM/.test(st)&&lastTick&&Date.now()-lastTick>30000;
+  if(!dead&&!stale)return;
+  rcN++;rcT=Date.now()+Math.min(30000,2000*2**Math.min(rcN,4));
+  setStatus("RECONNECTING (attempt "+rcN+")...");connect();
+},1500);
+render();
+})();
 </script>
 
 </body>
 </html>
-
